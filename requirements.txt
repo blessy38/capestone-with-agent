@@ -1,0 +1,25 @@
+# Prodapt Capstone — install in a venv: pip install -r requirements.txt
+
+# Orchestration
+langgraph>=0.2.0
+langchain-openai>=0.2.0
+langchain-core>=0.3.0
+
+# LlamaIndex (RAG + semantic SQL only — no LlamaIndex agents)
+llama-index>=0.11.0
+llama-index-embeddings-huggingface>=0.3.0
+llama-index-llms-openai>=0.2.0
+
+# Google ADK + A2A
+google-adk[a2a]>=0.3.0
+
+# Customer communications
+crewai>=0.80.0
+
+# UI
+streamlit>=1.39.0
+
+# Utilities
+python-dotenv>=1.0.0
+sentence-transformers>=3.0.0
+uvicorn>=0.30.0
