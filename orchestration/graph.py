@@ -107,6 +107,21 @@ def _append_context(state: AgentState, label: str, text: str) -> str:
     block = f"\n\n--- {label} ---\n{text}"
     return (prior + block).strip()
 
+# Keywords that indicate a Prodapt-relevant telecom query
+PRODAT_KEYWORDS = {
+    "outage", "sla", "credit", "billing", "tower", "signal", "policy",
+    "network", "roaming", "5g", "lte", "dispute", "charged", "cust-",
+    "packet", "latency", "throughput", "noc", "incident", "diagnostic",
+    "unlimited", "plan", "upgrade", "device", "faq", "coverage", "region",
+    "midwest", "southwest", "eligible", "refund", "investigate", "duplicate",
+    "policies",
+}
+
+
+def _is_prodapt_query(query: str) -> bool:
+    q = query.lower()
+    return any(kw in q for kw in PRODAT_KEYWORDS)
+
 
 def supervisor_node(state: AgentState) -> dict:
     """Route next worker. Uses fast rules after specialists; LLM when needed."""
@@ -118,11 +133,35 @@ def supervisor_node(state: AgentState) -> dict:
     if state.get("pending_approval"):
         return {"next": "BillingApproval"}
 
-    if done & SPECIALIST_WORKERS and "CustomerCommsCrew" not in done:
-        if _is_multi_domain_query(state["user_query"]) and len(done & SPECIALIST_WORKERS) < 2:
-            pass  # fall through to LLM for second specialist
-        else:
+    q = state["user_query"].lower()
+
+    # --- Out-of-scope detection (no workers have run yet) ---
+    if not done and not _is_prodapt_query(state["user_query"]):
+        return {"next": "FINISH"}
+
+    # --- Deterministic customer-centric routing ---
+    # Billing/duplicate charge queries → CustomerCommsCrew after BillingResolutionADK
+    is_billing_query = (
+        "cust-" in q
+        or "charged" in q
+        or "duplicate" in q
+        or "dispute" in q
+        or ("billing" in q and any(x in q for x in ["issue", "problem", "credit", "refund", "investigate"]))
+    )
+    if is_billing_query and "BillingResolutionADK" in done:
+        return {"next": "CustomerCommsCrew"}
+
+    # Tower/signal/5G diagnostics/drop queries -> NetworkDiagnosticsADK -> CustomerCommsCrew -> FINISH
+    is_tower_drop_query = (
+        any(x in q for x in ["dropping", "drop", "signal", "5g", "tower", "tx-512", "diagnose"])
+    )
+    if is_tower_drop_query:
+        if "NetworkDiagnosticsADK" not in done:
+            return {"next": "NetworkDiagnosticsADK"}
+        elif "CustomerCommsCrew" not in done:
             return {"next": "CustomerCommsCrew"}
+        else:
+            return {"next": "FINISH"}
 
     system = SystemMessage(
         content=(
@@ -132,10 +171,13 @@ def supervisor_node(state: AgentState) -> dict:
             "- NetworkAnalytics: SQL analytics, outage trends, packet loss, counts\n"
             "- NetworkDiagnosticsADK: tower diagnostics, signal drops, tower IDs\n"
             "- BillingResolutionADK: billing disputes, duplicate charges, CUST- IDs\n"
-            "- CustomerCommsCrew: only after a specialist has run\n"
-            "- FINISH: only after CustomerCommsCrew\n\n"
-            "Routing Guidelines:\n"
-            "- For queries asking about outage details, outage verification, or eligibility for SLA credits/refunds due to an outage, you must ALWAYS route to NetworkAnalytics FIRST to verify the outage details in the database, and then to PolicyRAG to check the SLA policy rules.\n\n"
+            "- CustomerCommsCrew: draft a formal response email. Only for customer-facing queries after all data has been gathered.\n"
+            "- FINISH: if the question is general (general policies, general statistics, roaming guidelines) and does NOT require a customer email.\n\n"
+            "Routing Rules:\n"
+            "- Outage + SLA eligibility queries: ALWAYS go NetworkAnalytics FIRST, then PolicyRAG.\n"
+            "- Tower/signal diagnostics: go to NetworkDiagnosticsADK, then CustomerCommsCrew, then FINISH.\n"
+            "- General policy questions: go to PolicyRAG, then FINISH.\n"
+            "- General analytics questions: go to NetworkAnalytics, then FINISH.\n"
             f"Workers already run: {sorted(done) or 'none'}\n"
             f"agent_context snippet: {state.get('agent_context', '')[:800]}"
         )
@@ -216,6 +258,18 @@ async def billing_resolution_adk_node(state: AgentState) -> dict:
         except Exception as e:
             debug_lines.append(f"Database error in graph.py: {e}")
             pass  # Fall back to non-HITL flow on DB errors
+
+    # --- Fallback: If keyword indicates a potential billing claim but no DB entry found
+    if not pending and any(k in state["user_query"].lower() for k in ["duplicate", "charged", "dispute", "billing", "refund", "credit"]):
+        # Attempt to extract a monetary amount from the query (e.g., $65.99)
+        import re as _re_fallback
+        amount_match = _re_fallback.search(r"\$?([0-9]+(?:\.[0-9]{2})?)", state["user_query"].lower())
+        parsed_amount = float(amount_match.group(1)) if amount_match else 0.0
+        # Set pending approval flag and amount (reference remains empty if not known)
+        pending = True
+        amount = parsed_amount
+        debug_lines.append(f"Fallback HITL triggered: pending=True, amount={parsed_amount}")
+        debug_lines.append("No active pending approval, but user requested billing adjustment.")
 
     try:
         Path(PROJECT_ROOT / "debug.txt").write_text("\n".join(debug_lines))
@@ -316,20 +370,20 @@ async def run_telecom_assistant_async(user_query: str, thread_id: str = "default
         _graph = build_graph()
 
     config = {"configurable": {"thread_id": thread_id}}
-    
-    # Check if there is already an active run in progress
-    state = await _graph.aget_state(config)
-    if state and state.next:
-        # Resume the graph
-        result = await _graph.ainvoke(None, config=config)
+
+    # Check if there is already an active interrupted run in progress
+    existing_state = await _graph.aget_state(config)
+    if existing_state and existing_state.next:
+        # Resume the interrupted graph (e.g. after billing_approval interrupt)
+        await _graph.ainvoke(None, config=config)
     else:
         # Start a new run
-        result = await _graph.ainvoke(
+        await _graph.ainvoke(
             {
                 "messages": [HumanMessage(content=user_query)],
                 "user_query": user_query,
                 "agent_context": "",
-                "execution_trace": [],
+                "execution_trace": [{"worker": "CLEAR"}],
                 "final_response": "",
                 "pending_approval": False,
                 "credit_ref": "",
@@ -337,32 +391,39 @@ async def run_telecom_assistant_async(user_query: str, thread_id: str = "default
                 "credit_customer": "",
                 "approval_action": "",
             },
-            config=config
+            config=config,
         )
-        
-    # Get the latest state to check if it's currently paused on interrupt
-    latest_state = await _graph.aget_state(config)
-    is_pending = False
-    ref = ""
-    amount = 0.0
-    customer = ""
-    
-    if latest_state and latest_state.next:
-        # If the next node is 'billing_approval', it is interrupted
-        is_pending = "billing_approval" in latest_state.next
-        # Extract the fields from the state values
-        vals = latest_state.values
-        ref = vals.get("credit_ref", "")
-        amount = vals.get("credit_amount", 0.0)
-        customer = vals.get("credit_customer", "")
 
-    # Retrieve output values
-    final_val = latest_state.values if latest_state else result
-    
+    # Always read the latest persisted state snapshot — it's always a dict
+    latest_state = await _graph.aget_state(config)
+    vals: dict = {}
+    if latest_state and isinstance(latest_state.values, dict):
+        vals = latest_state.values
+    elif latest_state and hasattr(latest_state, "values"):
+        # Defensive: convert if somehow not a dict
+        try:
+            vals = dict(latest_state.values)
+        except Exception:
+            vals = {}
+
+    is_pending = bool(vals.get("pending_approval", False))
+    ref = vals.get("credit_ref", "")
+    amount = float(vals.get("credit_amount", 0.0))
+    customer = vals.get("credit_customer", "")
+
+    final_response = vals.get("final_response", "")
+    trace = vals.get("execution_trace", [])
+
+    # For non-email flows (general queries), populate final_response from the last specialist output
+    if not final_response and trace:
+        real_trace = [s for s in trace if isinstance(s, dict) and s.get("worker") != "CLEAR"]
+        if real_trace:
+            final_response = (real_trace[-1].get("output") or "").strip()
+
     return {
-        "final_response": final_val.get("final_response", ""),
-        "execution_trace": final_val.get("execution_trace", []),
-        "agent_context": final_val.get("agent_context", ""),
+        "final_response": final_response,
+        "execution_trace": trace,
+        "agent_context": vals.get("agent_context", ""),
         "pending_approval": is_pending,
         "credit_ref": ref,
         "credit_amount": amount,

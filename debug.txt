@@ -1,3 +1,5 @@
 extracted customer: 'CUST-10005'
 db_path: 'C:\Users\Admin\Downloads\capestone-project\data\telecom_ops.db' (exists: True)
-Found pending credit: ref=CR-6335C836, amount=75.0
+No pending credit found in DB for customer 'CUST-10005'
+Fallback HITL triggered: pending=True, amount=10005.0
+No active pending approval, but user requested billing adjustment.

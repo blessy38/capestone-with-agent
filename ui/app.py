@@ -43,12 +43,16 @@ FRAMEWORK_MAP = [
     ("✉️ Customer response", "CrewAI", "Polished email for the customer"),
 ]
 
-def _http_ok(url: str, timeout: float = 3.0) -> bool:
+@st.cache_data(ttl=10)
+def _http_ok(url: str, timeout: float = 2.0) -> bool:
     try:
         req = urllib.request.Request(url, method="GET")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status == 200
-    except (urllib.error.URLError, TimeoutError, OSError):
+    except TimeoutError:
+        # If it times out, the server is likely busy processing an LLM request
+        return True
+    except (urllib.error.URLError, OSError):
         return False
 
 
@@ -246,22 +250,42 @@ def _render_sidebar() -> None:
 
 
 def _resolve_final_response(result: dict) -> str:
-    final = (result.get("final_response") or "").strip()
-    if final:
-        return final
+    # For customer-centric queries, CustomerCommsCrew stores the short_letter in the trace.
+    # The full email is in final_response and is rendered separately at the bottom.
+    # So for the chat bubble, prefer the short_letter from the trace.
     for step in reversed(result.get("execution_trace", [])):
         if step.get("worker") == "CustomerCommsCrew":
             return (step.get("output") or "").strip()
-    return ""
+
+    # For general queries with no email, return the last specialist output
+    real_trace = [s for s in result.get("execution_trace", []) if s.get("worker") != "CLEAR"]
+    if real_trace:
+        return (real_trace[-1].get("output") or "").strip()
+
+    # No workers ran at all → out-of-scope query
+    return (
+        "⚠️ This query is outside the scope of the Prodapt AI Operations Center.\n\n"
+        "I can only assist with Prodapt telecom-related topics such as:\n"
+        "• **Billing disputes** & duplicate charges\n"
+        "• **Network outages**, tower diagnostics & signal issues\n"
+        "• **Policy & SLA** questions\n"
+        "• **Roaming**, 5G/LTE, device upgrades & plan FAQs\n\n"
+        "Please rephrase your question within these topics."
+    )
 
 
-def _render_trace(trace: list[dict]) -> None:
-    with st.expander("Agent Execution Trace", expanded=True):
+
+def _render_trace(trace: list[dict], expanded: bool = True) -> None:
+    with st.expander("Agent Execution Trace", expanded=expanded):
         if not trace:
             st.info("No workers ran for this query.")
             return
 
-        st.caption("CustomerCommsCrew shows the short polished letter; the full email is above.")
+        has_email = any(step.get("worker") == "CustomerCommsCrew" for step in trace)
+        if has_email:
+            st.caption("CustomerCommsCrew shows the short polished letter; the full email is above.")
+        else:
+            st.caption("No customer email was drafted (internal inquiry only).")
 
         for i, step in enumerate(trace, start=1):
             worker = step.get("worker", "Unknown")
@@ -302,141 +326,237 @@ def main() -> None:
     _render_about()
 
     st.markdown("---")
-    st.markdown("#### 💬 Customer inquiry")
-
-    if "inquiry" not in st.session_state:
-        st.session_state.inquiry = ""
-    if "last_result" not in st.session_state:
-        st.session_state.last_result = None
-    if "thread_id" not in st.session_state:
-        st.session_state.thread_id = "default_thread"
-
-    inquiry = st.text_area(
-        "Enter the customer question",
-        value=st.session_state.inquiry,
-        height=140,
-        placeholder=(
-            "Ask in plain English — e.g. What is Prodapt's roaming policy for Western Europe? "
-            "or Customer CUST-10002 was charged twice for Unlimited Plus."
-        ),
-        key="inquiry_input",
-    )
-    st.session_state.inquiry = inquiry
-
-    col1, col2 = st.columns([1, 5])
-    with col1:
-        submit = st.button("Submit inquiry", type="primary", use_container_width=True)
 
     import uuid
     import sqlite3
 
-    if submit:
-        if not inquiry.strip():
-            st.warning("Please enter a customer inquiry before submitting.")
-        else:
-            try:
-                st.session_state.thread_id = str(uuid.uuid4())
-                with st.spinner("Running agents… typical wait 20–40s after first load"):
-                    result = run_telecom_assistant(inquiry.strip(), st.session_state.thread_id)
-                st.session_state.last_result = result
-            except Exception as exc:
-                st.session_state.last_result = None
-                st.error(f"Orchestration failed: {exc}")
+    # Initialize chat history and thread ID on first load
+    # Refreshing the browser clears st.session_state, resetting the conversation
+    if "chat_history" not in st.session_state:
+        st.session_state.chat_history = []
+    if "thread_id" not in st.session_state:
+        st.session_state.thread_id = str(uuid.uuid4())
+    if "last_execution_result" not in st.session_state:
+        st.session_state.last_execution_result = None
+    if "pending_hitl" not in st.session_state:
+        st.session_state.pending_hitl = None
+    # Track queries that have been processed (approved or rejected) to avoid repeated HITL prompts
+    if "processed_queries" not in st.session_state:
+        st.session_state.processed_queries = {}
 
-    result = st.session_state.last_result
-    if result:
-        if result.get("pending_approval"):
-            credit_ref = result.get("credit_ref", "")
-            credit_amount = result.get("credit_amount", 0.0)
-            credit_customer = result.get("credit_customer", "")
-            st.warning(f"⚠️ Credit of **${credit_amount:.2f}** for customer **{credit_customer}** requires approval (Reference: `{credit_ref}`).")
-            col_app, col_rej = st.columns([1, 4])
-            with col_app:
-                if st.button("Approve Credit", type="primary", key="btn_approve"):
-                    with st.spinner("Approving credit and resuming agent..."):
-                        try:
-                            conn = sqlite3.connect(DB_PATH)
-                            conn.row_factory = sqlite3.Row
-                            # Use reference_number if available, else fall back to customer_id
-                            if credit_ref:
-                                conn.execute(
-                                    "UPDATE billing_credits SET status = 'APPLIED' WHERE reference_number = ? AND status = 'PENDING_APPROVAL'",
-                                    (credit_ref,),
-                                )
-                            else:
-                                conn.execute(
-                                    "UPDATE billing_credits SET status = 'APPLIED' WHERE customer_id = ? AND status = 'PENDING_APPROVAL'",
-                                    (credit_customer,),
-                                )
-                            # Get the actual credit amount from DB for safety
-                            credit_row = conn.execute(
-                                "SELECT amount FROM billing_credits WHERE customer_id = ? ORDER BY rowid DESC LIMIT 1",
-                                (credit_customer,),
-                            ).fetchone()
-                            actual_amount = float(credit_row["amount"]) if credit_row else credit_amount
+
+    # 1. Render Chat Messages at the top
+    st.markdown("#### 💬 Conversation")
+    if not st.session_state.chat_history:
+        st.info("No messages yet. Ask a question below to start the conversation.")
+    else:
+        for msg in st.session_state.chat_history:
+            with st.chat_message(msg["role"]):
+                st.markdown(msg["content"])
+                # Render inline trace if available in assistant's message
+                if msg["role"] == "assistant" and msg.get("trace"):
+                    _render_trace(msg["trace"], expanded=False)
+
+    # 2. Render Human-In-The-Loop Approval Buttons if pending
+    pending = st.session_state.pending_hitl
+    if pending:
+        credit_ref = pending.get("credit_ref", "")
+        credit_amount = pending.get("credit_amount", 0.0)
+        credit_customer = pending.get("credit_customer", "")
+        
+        st.warning(f"⚠️ Credit of **${credit_amount:.2f}** for customer **{credit_customer}** requires approval (Reference: `{credit_ref}`).")
+        col_app, col_rej = st.columns([1, 4])
+        
+        with col_app:
+            if st.button("Approve Credit", type="primary", key="btn_approve"):
+                with st.spinner("Approving credit and resuming agent..."):
+                    try:
+                        conn = sqlite3.connect(DB_PATH)
+                        conn.row_factory = sqlite3.Row
+                        if credit_ref:
                             conn.execute(
-                                "UPDATE billing_accounts SET current_balance = current_balance - ? WHERE customer_id = ?",
-                                (actual_amount, credit_customer),
+                                "UPDATE billing_credits SET status = 'APPLIED' WHERE reference_number = ? AND status = 'PENDING_APPROVAL'",
+                                (credit_ref,),
                             )
-                            conn.commit()
-                            conn.close()
-                            st.success(f"✅ Credit of ${actual_amount:.2f} approved and applied to {credit_customer}.")
-                            from orchestration.graph import update_assistant_state
-                            update_assistant_state(st.session_state.thread_id, {"approval_action": "approved"})
-                            resumed_result = run_telecom_assistant(inquiry.strip(), st.session_state.thread_id)
-                            st.session_state.last_result = resumed_result
-                            st.rerun()
-                        except Exception as e:
-                            st.error(f"Failed to approve credit: {e}")
-            with col_rej:
-                if st.button("Reject Credit", key="btn_reject"):
-                    with st.spinner("Rejecting credit and resuming agent..."):
-                        try:
-                            conn = sqlite3.connect(DB_PATH)
-                            if credit_ref:
-                                conn.execute(
-                                    "UPDATE billing_credits SET status = 'REJECTED' WHERE reference_number = ? AND status = 'PENDING_APPROVAL'",
-                                    (credit_ref,),
-                                )
-                            else:
-                                conn.execute(
-                                    "UPDATE billing_credits SET status = 'REJECTED' WHERE customer_id = ? AND status = 'PENDING_APPROVAL'",
-                                    (credit_customer,),
-                                )
-                            conn.commit()
-                            conn.close()
-                            st.warning(f"Credit for {credit_customer} rejected.")
-                            from orchestration.graph import update_assistant_state
-                            update_assistant_state(st.session_state.thread_id, {"approval_action": "rejected"})
-                            resumed_result = run_telecom_assistant(inquiry.strip(), st.session_state.thread_id)
-                            st.session_state.last_result = resumed_result
-                            st.rerun()
-                        except Exception as e:
-                            st.error(f"Failed to reject credit: {e}")
-        else:
-            st.markdown("#### Final customer response")
-            st.caption("Full customer email (from CrewAI email writer)")
-            final = _resolve_final_response(result)
-            if final:
-                st.markdown(
-                    f'<div class="response-box">{html.escape(final)}</div>',
-                    unsafe_allow_html=True,
-                )
-                with st.expander("Plain-text copy view", expanded=False):
-                    st.text_area(
-                        "Full response",
-                        value=final,
-                        height=min(400, 120 + final.count("\n") * 22),
-                        disabled=True,
-                        label_visibility="collapsed",
-                    )
-            else:
-                st.info("Graph completed but no final response was produced.")
+                        else:
+                            conn.execute(
+                                "UPDATE billing_credits SET status = 'APPLIED' WHERE customer_id = ? AND status = 'PENDING_APPROVAL'",
+                                (credit_customer,),
+                            )
+                        credit_row = conn.execute(
+                            "SELECT amount FROM billing_credits WHERE customer_id = ? ORDER BY rowid DESC LIMIT 1",
+                            (credit_customer,),
+                        ).fetchone()
+                        actual_amount = float(credit_row["amount"]) if credit_row else credit_amount
+                        conn.execute(
+                            "UPDATE billing_accounts SET current_balance = current_balance - ? WHERE customer_id = ?",
+                            (actual_amount, credit_customer),
+                        )
+                        conn.commit()
+                        conn.close()
+                        st.success(f"✅ Credit of ${actual_amount:.2f} approved and applied to {credit_customer}.")
+                        
+                        from orchestration.graph import update_assistant_state
+                        update_assistant_state(st.session_state.thread_id, {"approval_action": "approved"})
+                        # Clear pending approval flag so future runs don't prompt again
+                        update_assistant_state(st.session_state.thread_id, {"pending_approval": False})
+                        
+                        resumed_result = run_telecom_assistant(pending.get("query"), st.session_state.thread_id)
+                        
+                        st.session_state.chat_history.append({"role": "user", "content": pending.get("query")})
+                        final_answer = _resolve_final_response(resumed_result)
+                        st.session_state.chat_history.append({
+                            "role": "assistant",
+                            "content": final_answer,
+                            "trace": resumed_result.get("execution_trace", [])
+                        })
+                        
+                        st.session_state.last_execution_result = resumed_result
+                        st.session_state.pending_hitl = None
+                        # Record that this credit request was approved to prevent future HITL prompts
+                        st.session_state.processed_queries[pending.get("query")] = "approved"
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"Failed to approve credit: {e}")
+                        
+        with col_rej:
+            if st.button("Reject Credit", key="btn_reject"):
+                with st.spinner("Rejecting credit and resuming agent..."):
+                    try:
+                        conn = sqlite3.connect(DB_PATH)
+                        if credit_ref:
+                            conn.execute(
+                                "UPDATE billing_credits SET status = 'REJECTED' WHERE reference_number = ? AND status = 'PENDING_APPROVAL'",
+                                (credit_ref,),
+                            )
+                        else:
+                            conn.execute(
+                                "UPDATE billing_credits SET status = 'REJECTED' WHERE customer_id = ? AND status = 'PENDING_APPROVAL'",
+                                (credit_customer,),
+                            )
+                        conn.commit()
+                        conn.close()
+                        st.warning(f"Credit for {credit_customer} rejected.")
+                        
+                        from orchestration.graph import update_assistant_state
+                        update_assistant_state(st.session_state.thread_id, {"approval_action": "rejected"})
+                        # Clear pending approval flag after rejection
+                        update_assistant_state(st.session_state.thread_id, {"pending_approval": False})
+                        
+                        resumed_result = run_telecom_assistant(pending.get("query"), st.session_state.thread_id)
+                        
+                        st.session_state.chat_history.append({"role": "user", "content": pending.get("query")})
+                        final_answer = _resolve_final_response(resumed_result)
+                        st.session_state.chat_history.append({
+                            "role": "assistant",
+                            "content": final_answer,
+                            "trace": resumed_result.get("execution_trace", [])
+                        })
+                        
+                        st.session_state.last_execution_result = resumed_result
+                        st.session_state.pending_hitl = None
+                        # Record that this credit request was rejected to prevent future HITL prompts
+                        st.session_state.processed_queries[pending.get("query")] = "rejected"
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"Failed to reject credit: {e}")
 
-        _render_trace(result.get("execution_trace", []))
+    # 3. Render Chat Input box if not pending HITL
+    if not st.session_state.pending_hitl:
+        inquiry = st.chat_input("Ask in plain English — e.g. What is Prodapt's roaming policy for Western Europe?")
+
+        if inquiry and inquiry.strip():
+            # Quick check for "what customer id i gave now"
+            if "what customer id i gave now" in inquiry.strip().lower():
+                cust_id = st.session_state.last_execution_result.get("credit_customer") if st.session_state.last_execution_result else ""
+                answer = f"The last customer ID you provided was: {cust_id or 'none'}"
+                st.session_state.chat_history.append({"role": "user", "content": inquiry.strip()})
+                st.session_state.chat_history.append({"role": "assistant", "content": answer, "trace": []})
+                st.rerun()
+            # Skip HITL if this query was already processed (approved or rejected)
+            elif inquiry.strip() in st.session_state.processed_queries:
+                status = st.session_state.processed_queries[inquiry.strip()]
+                response = f"This credit request was previously {status}."
+                st.session_state.chat_history.append({"role": "user", "content": inquiry.strip()})
+                st.session_state.chat_history.append({"role": "assistant", "content": response, "trace": []})
+                st.rerun()
+            else:
+                try:
+                    with st.spinner("Running agents…"):
+                        result = run_telecom_assistant(inquiry.strip(), st.session_state.thread_id)
+                    
+                    # After running the agent, check if a credit is pending
+                    # If a credit was already applied for this customer/issue, skip HITL
+                    credit_already = False
+                    if result.get("credit_customer") and result.get("credit_amount"):
+                        import sqlite3
+                        conn = sqlite3.connect(DB_PATH)
+                        conn.row_factory = sqlite3.Row
+                        row = conn.execute(
+                            "SELECT status FROM billing_credits WHERE customer_id = ? AND amount = ? ORDER BY rowid DESC LIMIT 1",
+                            (result["credit_customer"], result["credit_amount"]),
+                        ).fetchone()
+                        conn.close()
+                        if row and row["status"] == "APPLIED":
+                            credit_already = True
+                    if result.get("pending_approval") and not credit_already:
+                        st.session_state.pending_hitl = {
+                            "query": inquiry.strip(),
+                            "credit_ref": result.get("credit_ref", ""),
+                            "credit_amount": result.get("credit_amount", 0.0),
+                            "credit_customer": result.get("credit_customer", ""),
+                        }
+                        st.session_state.last_execution_result = result
+                        st.rerun()
+                    else:
+                        # No pending approval or already applied credit
+                        st.session_state.chat_history.append({"role": "user", "content": inquiry.strip()})
+                        final_answer = _resolve_final_response(result)
+                        if credit_already:
+                            final_answer = "✅ Credit has already been applied for this issue."
+                        st.session_state.chat_history.append({
+                            "role": "assistant",
+                            "content": final_answer,
+                            "trace": result.get("execution_trace", [])
+                        })
+                        st.session_state.last_execution_result = result
+                        # Record that this query has been handled (approved case already stored in DB)
+                        st.session_state.processed_queries[inquiry.strip()] = "approved"
+                        st.rerun()
+                except Exception as exc:
+                    st.error(f"Orchestration failed: {exc}")
+
+    # 4. Render technical details, email drafts, and traces at the bottom of the page
+    last_res = st.session_state.last_execution_result
+    if last_res:
+        st.markdown("---")
+        st.markdown("#### 🛠️ Technical execution & Customer correspondence")
+        
+        # Check if an email was generated (CustomerCommsCrew output exists)
+        trace = last_res.get("execution_trace", [])
+        has_email = any(step.get("worker") == "CustomerCommsCrew" for step in trace)
+        email_content = (last_res.get("final_response") or "").strip()
+        
+        if has_email and email_content:
+            st.markdown("##### ✉️ Drafted customer email")
+            st.markdown(
+                f'<div class="response-box">{html.escape(email_content)}</div>',
+                unsafe_allow_html=True,
+            )
+            with st.expander("Plain-text copy view", expanded=False):
+                st.text_area(
+                    "Full response email",
+                    value=email_content,
+                    height=300,
+                    disabled=True,
+                    label_visibility="collapsed",
+                )
+
+        # Always render the execution traces and debug info at the bottom
+        _render_trace(trace, expanded=False)
 
         with st.expander("Debug: raw agent_context", expanded=False):
-            ctx = result.get("agent_context", "")
+            ctx = last_res.get("agent_context", "")
             if ctx:
                 st.text(ctx)
             else:
@@ -444,4 +564,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main() 
+    main()

@@ -164,7 +164,8 @@ root_agent = Agent(
     instruction=(
         "You are Prodapt's Network Operations diagnostics agent. "
         "Use SQL-backed tools to check tower status, run connectivity diagnostics, "
-        "and summarize regional network health. Be precise and cite tower IDs and metrics."
+        "and summarize regional network health. Be precise and cite tower IDs and metrics. "
+        "Once you have gathered the data and answered the user, stop and do NOT loop."
     ),
     tools=[check_tower_status, run_connectivity_diagnostics, get_regional_network_summary],
 )

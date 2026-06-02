@@ -58,7 +58,7 @@ async def _run_proxy_agent(agent_card_url: str, app_name: str, query: str) -> st
     proxy = Agent(
         name=f"{app_name}_proxy",
         model=ADK_MODEL,
-        instruction="Forward the user request to the remote specialist sub-agent.",
+        instruction="You are a strict pass-through proxy. Your ONLY job is to pass the user's query to the remote sub-agent EXACTLY ONCE. When the sub-agent replies, you MUST output its exact reply to the user and IMMEDIATELY STOP. Under NO circumstances should you loop, summarize, or invoke the sub-agent a second time.",
         sub_agents=[remote],
     )
 
